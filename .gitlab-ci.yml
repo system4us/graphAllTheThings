@@ -1,0 +1,183 @@
+# Pipeline: vet and test on every push; on a version tag (vX.Y.Z) it builds the web app and the binaries of every
+# platform, mirrors a snapshot to GitHub with the release binaries, and publishes the npm launcher and the Docker image.
+#
+# gatt needs CGO (tree-sitter), so every platform is cross-compiled in one Linux image with the C toolchains of all of
+# them (ghcr.io/goreleaser/goreleaser-cross: gcc, aarch64 gcc, mingw-w64, osxcross). GitLab's free runners have no macOS
+# or Windows machines to build natively on, as GitHub Actions had.
+#
+# Required CI/CD variables (the group's, Settings > CI/CD > Variables):
+#   GH_APP_ID, GH_INSTALLATION_ID, GH_APP_PRIVATE_KEY (or GH_APP_PRIVATE_KEY_FILE)   the "system4us" GitHub App
+#   NPM_TOKEN                                  an npm token that may publish `gatt-graph`
+#   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN        Docker Hub, for system4us/gatt
+# The npm package is a single launcher that downloads the matching binary (verifying its SHA-256) from the GitHub release
+# on install (see npm/install.js). Tags matching v* must be protected, or these protected variables do not reach them.
+
+stages:
+  - test
+  - package
+  - publish
+
+variables:
+  CROSS_IMAGE: ghcr.io/goreleaser/goreleaser-cross:v1.25.9
+
+.release_tag: &release_tag
+  if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/
+
+# The web app and the binaries are built for a release tag, and also by hand (CI/CD > Pipelines > Run pipeline on any
+# branch, or the pipelines API), which builds them without publishing anything: a way to check the cross-compilation.
+.build_rules:
+  rules:
+    - <<: *release_tag
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+
+test:
+  stage: test
+  image: golang:1.25-bookworm
+  rules:
+    - if: $SKIP_TESTS != "1"
+  script:
+    - go vet ./...
+    - go test ./...
+
+# The web app, which the binaries embed.
+ui:
+  stage: package
+  image: node:22-bookworm-slim
+  rules: !reference [.build_rules, rules]
+  script:
+    - cd web && npm ci && npm run build && cd ..
+    - rm -rf internal/webui/dist && mkdir -p internal/webui/dist
+    - cp -R web/dist/. internal/webui/dist/
+    - printf 'Built by CI\n' > internal/webui/dist/README
+  artifacts:
+    paths:
+      - internal/webui/dist
+    expire_in: 1 day
+
+pack:
+  stage: package
+  image:
+    name: $CROSS_IMAGE
+    entrypoint: [""]
+  needs: [ui]
+  rules: !reference [.build_rules, rules]
+  variables:
+    CGO_ENABLED: "1"
+    GOFLAGS: -buildvcs=false
+  script:
+    - sh scripts/release-build.sh "${CI_COMMIT_TAG:-v0.0.0-$CI_COMMIT_SHORT_SHA}" dist
+  artifacts:
+    paths:
+      - dist/gatt-*
+      - dist/checksums.txt
+    expire_in: 30 days
+
+# Mirror to GitHub: GitLab is the source of truth, with the full history. GitHub is the public copy and gets a single
+# commit: a snapshot of the tree of the commit with no history behind it. Pushed as the "system4us" GitHub App (see
+# scripts/gh-app-token.mjs). A version tag is put on that snapshot too, along with the release binaries.
+# GitHub's main only moves to the commit that is still GitLab's main: a pipeline that finishes after a newer one, a
+# retried old job, or a tag on an older commit never takes it back. resource_group runs one mirror job at a time, so
+# that check and the push cannot interleave with another pipeline's.
+mirror_github:
+  stage: publish
+  image: node:22-alpine
+  resource_group: github_mirror
+  needs:
+    - job: test
+      optional: true
+    - job: pack
+      optional: true
+      artifacts: true
+  before_script:
+    - apk add --no-cache git
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+    - <<: *release_tag
+  script:
+    - TOKEN=$(node scripts/gh-app-token.mjs)
+    - git remote add github "https://x-access-token:${TOKEN}@github.com/system4us/graphAllTheThings.git"
+    # One commit with no parents: the tree of the commit, under a neutral identity (no personal email leaves GitLab)
+    # and at its commit time in UTC. The same commit thus always gives the same snapshot: the main and the tag
+    # pipelines of a commit push the same one, and a retry pushes nothing new (a Go module version is the tag's commit,
+    # so a tag must never be pointed at a different snapshot).
+    - export GIT_AUTHOR_NAME="gatt" GIT_AUTHOR_EMAIL="gatt@users.noreply.github.com"
+    - export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+    - export GIT_AUTHOR_DATE="$(git log -1 --format=%ct "$CI_COMMIT_SHA") +0000"
+    - export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+    - SNAP=$(git commit-tree "$CI_COMMIT_SHA^{tree}" -m "$(git log -1 --format=%s "$CI_COMMIT_SHA")")
+    - TIP=$(git ls-remote --exit-code "$CI_REPOSITORY_URL" refs/heads/main)
+    - TIP=$(echo "$TIP" | cut -f1)
+    - |
+      if [ "$TIP" = "$CI_COMMIT_SHA" ]; then
+        git push --force github "$SNAP:refs/heads/main"
+      else
+        echo "GitLab's main is at $TIP, not $CI_COMMIT_SHA: GitHub's main is left as it is"
+      fi
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        git tag -f "$CI_COMMIT_TAG" "$SNAP"
+        git push --force github "refs/tags/$CI_COMMIT_TAG:refs/tags/$CI_COMMIT_TAG"
+        GH_TOKEN="$TOKEN" node scripts/gh-release.mjs "$CI_COMMIT_TAG" dist
+      fi
+
+# The npm launcher downloads its binary from the GitHub release, so it is published once that release exists.
+publish_npm:
+  stage: publish
+  image: node:22-alpine
+  needs: [mirror_github]
+  rules:
+    - <<: *release_tag
+  script:
+    - echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$HOME/.npmrc"
+    - node scripts/npm-publish.mjs "${CI_COMMIT_TAG#v}"
+
+# Docker image of system4us/gatt for linux/amd64 and linux/arm64, from the binaries `pack` built (see BIN_SRC in the
+# Dockerfile). vX.Y.Z -> :X.Y.Z, :X.Y and :latest; vX.Y.Z-rc.N -> :X.Y.Z-rc.N and :beta.
+publish_docker:
+  stage: publish
+  image: docker:27
+  services:
+    - docker:27-dind
+  needs: [pack]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKERHUB_IMAGE: "system4us/gatt"
+  rules:
+    - <<: *release_tag
+  before_script:
+    - apk add --no-cache curl jq
+    - printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+  script:
+    - |
+      set -eu
+      VERSION="${CI_COMMIT_TAG#v}"
+      case "$VERSION" in
+        *-*) TAGS="$VERSION beta" ;;
+        *) TAGS="$VERSION ${VERSION%.*} latest" ;;
+      esac
+      TAG_ARGS=""
+      for t in $TAGS; do TAG_ARGS="$TAG_ARGS -t ${DOCKERHUB_IMAGE}:$t"; done
+      # Registers the emulators the arm64 stages of the image need (its runtime packages and the embedding worker).
+      docker run --privileged --rm tonistiigi/binfmt --install arm64
+      # The dind daemon needs TLS, which buildx only takes from a context.
+      docker context create ci --docker "host=${DOCKER_HOST},ca=${DOCKER_CERT_PATH}/ca.pem,cert=${DOCKER_CERT_PATH}/cert.pem,key=${DOCKER_CERT_PATH}/key.pem"
+      docker buildx create --name release --driver docker-container --use ci
+      docker buildx build --platform linux/amd64,linux/arm64 --build-arg BIN_SRC=prebuilt \
+        --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        $TAG_ARGS --push .
+      # Sync the Docker Hub repository overview from docs/dockerhub.md.
+      if [ -f docs/dockerhub.md ]; then
+        LOGIN_JSON=$(jq -n --arg u "$DOCKERHUB_USERNAME" --arg p "$DOCKERHUB_TOKEN" '{username:$u,password:$p}')
+        HUB_JWT=$(curl -fsSL -X POST "https://hub.docker.com/v2/users/login/" -H "Content-Type: application/json" -d "$LOGIN_JSON" | jq -r '.token // empty' || true)
+        if [ -n "$HUB_JWT" ]; then
+          jq -Rs '{full_description: .}' docs/dockerhub.md | \
+            curl -fsSL -X PATCH "https://hub.docker.com/v2/repositories/${DOCKERHUB_IMAGE}/" \
+              -H "Authorization: Bearer ${HUB_JWT}" \
+              -H "Content-Type: application/json" \
+              -d @- >/dev/null || echo "warning: could not update Docker Hub README"
+        else
+          echo "warning: Docker Hub API login failed; skipped README sync"
+        fi
+      fi
+  after_script:
+    - docker logout || true
